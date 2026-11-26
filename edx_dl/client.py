@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import httpx
@@ -15,6 +19,19 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 BASE_URL = "https://courses.edx.org"
 OAUTH_CLIENT_ID = "brd4bg3iRGxsIUUKmXey339s1llgfFhc095Mxc8U"
 
+
+def grant_rejected(exc: httpx.HTTPStatusError) -> bool:
+    if exc.response.status_code == 401:
+        return True
+    if exc.response.status_code != 400:
+        return False
+    try:
+        payload = exc.response.json()
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("error") == "invalid_grant"
+
+
 class EdxAuthError(Exception):
     """Raised when authentication fails or the session has expired."""
 
@@ -23,15 +40,50 @@ class EdxNotEnrolledError(Exception):
     """Raised when the user is not enrolled in the requested course."""
 
 
-def _save_config(data: dict[str, Any]) -> None:
+@contextmanager
+def _session_write_lock() -> Iterator[None]:
+    """Serialize the refresh commit, explicit login and logout across CLI processes."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(data, indent=2))
+    with (CONFIG_DIR / ".session.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield  # Closing the handle releases the lock on either platform.
+
+
+def _save_config(data: dict[str, Any]) -> None:
+    # Publish the whole session at once so readers see either the old or new JSON.
+    tmp = NamedTemporaryFile(dir=CONFIG_DIR, delete=False)
+    try:
+        with tmp:
+            tmp.write(json.dumps(data, indent=2).encode("utf-8"))
+        os.replace(tmp.name, CONFIG_FILE)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def _load_config() -> dict[str, Any]:
-    if not CONFIG_FILE.exists():
+    try:
+        data = CONFIG_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
-    return json.loads(CONFIG_FILE.read_text())
+    return json.loads(data)
+
+
+def logout() -> None:
+    """Forget the saved local session, including its refresh token."""
+    try:
+        CONFIG_FILE.stat()
+    except FileNotFoundError:
+        return
+    with _session_write_lock():
+        CONFIG_FILE.unlink(missing_ok=True)
 
 
 def _auth_headers(token: str) -> dict[str, str]:
@@ -83,7 +135,8 @@ def login(email: str, password: str) -> dict[str, Any]:
         "username": username,
         "email": email,
     }
-    _save_config(config)
+    with _session_write_lock():
+        _save_config(config)
     return config
 
 
@@ -109,39 +162,59 @@ def ensure_token() -> tuple[str, str]:
 
     Raises EdxAuthError if the token cannot be refreshed.
     """
-    cfg = _load_config()
-    token = cfg.get("access_token", "")
-    username = cfg.get("username", "")
+    while True:
+        cfg = _load_config()
+        token = cfg.get("access_token", "")
+        username = cfg.get("username", "")
 
-    if not token or not username:
-        raise EdxAuthError("Not logged in. Run `edx-dl login` first.")
+        if not token or not username:
+            raise EdxAuthError("Not logged in. Run `edx-dl login` first.")
 
-    if not _is_token_expired(token):
-        return token, username
+        if not _is_token_expired(token):
+            return token, username
 
-    refresh = cfg.get("refresh_token", "")
-    if not refresh:
-        raise EdxAuthError(
-            "Session expired and no refresh token available. Run `edx-dl login` again."
-        )
+        refresh = cfg.get("refresh_token", "")
+        if not refresh:
+            raise EdxAuthError(
+                "Session expired and no refresh token available. Run `edx-dl login` again."
+            )
 
+        try:
+            payload = _refresh_access_token(refresh)
+        except httpx.HTTPStatusError as exc:
+            if _load_config() != cfg:
+                continue
+            raise EdxAuthError(
+                "Session expired and refresh failed. Run `edx-dl login` again."
+            ) from exc
+
+        new_token = payload["access_token"]
+        claims = _decode_jwt(new_token)
+        username = claims.get("preferred_username") or username
+
+        with _session_write_lock():
+            # Logout, login or another refresh may have completed during the HTTP request.
+            if _load_config() != cfg:
+                continue
+            cfg["access_token"] = new_token
+            cfg["refresh_token"] = payload.get("refresh_token", refresh)
+            cfg["username"] = username
+            _save_config(cfg)
+        return new_token, username
+
+
+def session_username() -> str | None:
+    """Resolve the local session identity, refreshing an expiring token if possible."""
     try:
-        payload = _refresh_access_token(refresh)
-    except httpx.HTTPStatusError:
-        raise EdxAuthError(
-            "Session expired and refresh failed. Run `edx-dl login` again."
-        )
-
-    new_token = payload["access_token"]
-    claims = _decode_jwt(new_token)
-    username = claims.get("preferred_username") or username
-
-    cfg["access_token"] = new_token
-    cfg["refresh_token"] = payload.get("refresh_token", refresh)
-    cfg["username"] = username
-    _save_config(cfg)
-
-    return new_token, username
+        _, username = ensure_token()
+    except EdxAuthError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, httpx.HTTPStatusError) and not grant_rejected(cause):
+            raise cause
+        return None
+    if not isinstance(username, str) or not username:
+        raise ValueError("Invalid username in saved session.")
+    return username
 
 
 def fetch_enrollments(token: str, username: str) -> list[dict[str, Any]]:
