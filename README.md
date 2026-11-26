@@ -118,25 +118,7 @@ edx-dl login --json --email you@example.com
 edx-dl courses --json
 ```
 
-For `login --json`, supply `--email` and pipe one UTF-8 password line to stdin. LF and CRLF line endings are removed, and spaces are preserved. A final line ending at EOF also works. An empty password, invalid UTF-8 or an interactive stdin returns `invalid_arguments`. An explicit `--password` takes precedence and bypasses stdin, but places the password in the process arguments. Interactive `edx-dl login` prompts for missing credentials and hides password entry.
-
-For example, a Dart caller can write the password directly to the child's pipe:
-
-```dart
-import 'dart:convert';
-import 'dart:io';
-
-Future<(int, Map<String, dynamic>)> login(String email, String password) async {
-  final child = await Process.start('edx-dl', ['login', '--json', '--email', email]);
-  final stdoutText = child.stdout.transform(utf8.decoder).join();
-  final stderrDone = child.stderr.drain<void>();
-  child.stdin.add(utf8.encode('$password\n'));
-  await child.stdin.close();
-  final text = await stdoutText;
-  await stderrDone;
-  return (await child.exitCode, jsonDecode(text) as Map<String, dynamic>);
-}
-```
+For `login --json`, supply `--email` and write one UTF-8 password line to the child process’s stdin, then close the pipe. LF and CRLF line endings are removed, and spaces are preserved. A final line ending at EOF also works. An empty password, invalid UTF-8 or an interactive stdin returns `invalid_arguments`. An explicit `--password` takes precedence and bypasses stdin, but places the password in the process arguments. Interactive `edx-dl login` prompts for missing credentials and hides password entry.
 
 Each invocation writes one object. Login returns the username after saving the session. Courses returns one entry per course ID in enrollment order, or an empty array. Example responses, one per invocation:
 
@@ -153,7 +135,7 @@ Each invocation writes one object. Login returns the username after saving the s
 edx-dl download --json "course-v1:HarvardX+CS50+X" --subs en --output ./downloads
 ```
 
-Read stdout as JSON Lines while the process runs. In Dart, use `child.stdout.transform(utf8.decoder).transform(const LineSplitter())`, decode each line with `jsonDecode`, and drain stderr concurrently. A course with one video and one published English transcript could produce:
+Read stdout one line at a time while the process runs. Parse each line as a JSON object and drain stderr concurrently. A course with one video and one published English transcript could produce:
 
 ```jsonl
 {"type":"started","course_id":"course-v1:HarvardX+CS50+X","title":"CS50","total_files":2}

@@ -24,9 +24,9 @@ For login, write the password as UTF-8 to the child's stdin and close the pipe. 
 
 ## Transport and decoding
 
-Stdout contains UTF-8 JSON, one object per LF-terminated line. The CLI flushes each line. Read stdout incrementally and drain stderr concurrently. Stderr is an optional diagnostic channel. In Dart, apply `utf8.decoder`, then `LineSplitter`, then `jsonDecode`. A pipe read can contain a fragment of a record or several records.
+Stdout contains UTF-8 JSON, one object per LF-terminated line. The CLI flushes each line. Read stdout incrementally and drain stderr concurrently. Stderr is an optional diagnostic channel. A pipe read can contain part of a UTF-8 character, part of a record, or several records. Buffer bytes up to each LF, decode the complete line as UTF-8, and parse it as one JSON object.
 
-All listed fields are required for their record variant unless marked conditional. JSON integers map to Dart `int`. Consumers can ignore additional object fields. The command is known from the invocation. Records carry no protocol version or command discriminator.
+All listed fields are required for their record variant unless marked conditional. In field descriptions, `int` denotes an integer-valued JSON number. Consumers can ignore additional object fields. The command is known from the invocation. Records carry no protocol version or command discriminator.
 
 ## Session and course list
 
