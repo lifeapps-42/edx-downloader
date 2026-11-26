@@ -120,12 +120,12 @@ edx-dl courses --json
 
 For `login --json`, supply `--email` and write one UTF-8 password line to the child process’s stdin, then close the pipe. LF and CRLF line endings are removed, and spaces are preserved. A final line ending at EOF also works. An empty password, invalid UTF-8 or an interactive stdin returns `invalid_arguments`. An explicit `--password` takes precedence and bypasses stdin, but places the password in the process arguments. Interactive `edx-dl login` prompts for missing credentials and hides password entry.
 
-Each invocation writes one object. Login returns the username after saving the session. Courses returns one entry per course ID in enrollment order, or an empty array. Example responses, one per invocation:
+Each invocation writes one object. Login returns the username after saving the session. Courses returns one item per course ID in `data.courses`. Each item includes the course fields, cover and description URLs, learner-specific data under `enrollment`, and the `is_primary` flag. Example responses, one per invocation:
 
 ```jsonl
 {"type":"result","data":{"username":"alex"}}
 {"type":"error","error":{"code":"invalid_credentials","message":"edX rejected the email or password."}}
-{"type":"result","data":{"courses":[{"id":"course-v1:HarvardX+CS50+X","name":"CS50","org":"HarvardX"}]}}
+{"type":"result","data":{"courses":[{"id":"course-v1:HarvardX+CS50+X","name":"CS50","org":"HarvardX","is_self_paced":true,"image_url":null,"about_url":null,"enrollment":{"mode":"audit"},"is_primary":true}]}}
 {"type":"error","error":{"code":"auth_required","message":"Run edx-dl login to continue."}}
 ```
 

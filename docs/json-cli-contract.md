@@ -37,9 +37,31 @@ A successful record has `type: "result"` and a `data` object. A rejected or fail
 | `login` | `username: string`. The result is emitted after the session is saved. The email can serve as the username when edX supplies no preferred username. |
 | `status` | `username: string or null`. A string identifies the current session. A null means login is required. Both are successful queries with exit code 0. |
 | `logout` | `username: null`. The local session has been cleared or was already absent. Both outcomes have exit code 0. |
-| `courses` | `courses: array` of objects with `id`, `name`, and `org`. These are course metadata strings from edX. A missing metadata key defaults to an empty string. Explicit upstream nulls are passed through, so a wrapper should handle them when decoding. Use a populated `id` as the download argument. |
+| `courses` | `courses: array`. Each item contains all course fields, an `enrollment` object and an `is_primary` boolean. An empty list yields `{"courses":[]}` with exit code 0. |
 
-Courses appear in enrollment order, keeping the first occurrence of each ID. Zero enrollments yields an empty array and exit code 0.
+Use `data.courses[].id` as the download argument. The CLI copies each field of the upstream course object directly onto the list item. All other fields of the learner's enrollment record go in `enrollment`, which is an empty object when the record contains only course data. Both levels preserve unknown fields, nested structures and explicit nulls. Missing `id`, `name` and `org` keys default to empty strings.
+
+The CLI reserves four keys on each list item:
+
+| Key | Meaning |
+| --- | --- |
+| `enrollment` | Learner-specific metadata, for example `enrollment.mode` or `enrollment.certificate`. |
+| `is_primary` | True for the first course identified by edX as primary, false for all others. If edX supplies no primary course, every item has this flag set to false. |
+| `image_url` | Cover URL from `media.course_image.uri`, falling back to `course_image`. |
+| `about_url` | Course description URL from `course_about`. |
+
+Both URL aliases resolve relative paths against the LMS URL and return null for missing or blank values. The original URL fields keep their upstream values.
+
+The CLI follows pagination internally and requests course progress with the initial enrollment request. Courses keep their first-seen order, processing each page's primary course before its regular results. If an ID appears again, the CLI adds previously missing course and enrollment fields while keeping the first value for each key. A later primary designation updates the flag on the existing item.
+
+Available fields depend on the deployment, course and learner. [Open edX enrollment serializers](https://github.com/openedx/openedx-platform/blob/master/lms/djangoapps/mobile_api/users/serializers.py)
+
+| Location on the list item | Examples |
+| --- | --- |
+| Course fields | `id`, `name`, `number`, `org`, `org_logo`, `start`, `start_display`, `start_type`, `end`, `is_self_paced`, `dynamic_upgrade_deadline`, `courseware_access`, `subscription_id` |
+| Course media and links | `media`, `course_image`, `course_about`, `course_sharing_utm_parameters`, `course_updates`, `course_handouts`, `discussion_url`, legacy `video_outline` |
+| `enrollment` | `created`, `is_active`, `mode`, `course_modes`, `audit_access_expires`, `certificate`, `course_progress` (assignment counts) |
+| `enrollment` on the primary course | `course_status` (last visited course location), `course_assignments` (past and future assignments) |
 
 Example login records from two separate invocations:
 
@@ -63,7 +85,7 @@ Logout removes local credentials and works offline, including when the saved JSO
 Example courses records from two separate invocations:
 
 ```jsonl
-{"type":"result","data":{"courses":[{"id":"course-v1:HarvardX+CS50+X","name":"CS50","org":"HarvardX"}]}}
+{"type":"result","data":{"courses":[{"id":"course-v1:HarvardX+CS50+X","name":"CS50","org":"HarvardX","is_self_paced":true,"image_url":null,"about_url":null,"enrollment":{"mode":"audit"},"is_primary":true}]}}
 {"type":"error","error":{"code":"auth_required","message":"Run edx-dl login to continue."}}
 ```
 

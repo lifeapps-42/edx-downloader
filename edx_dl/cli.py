@@ -3,7 +3,8 @@ from __future__ import annotations
 import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
+from urllib.parse import urljoin
 
 import typer
 from rich.console import Console
@@ -119,6 +120,42 @@ def logout(
         console.print("Logged out locally.")
 
 
+def _course_url(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return urljoin(client.BASE_URL, value.strip())
+    return None
+
+
+def _json_courses(token: str, username: str) -> list[dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    primary_seen = False
+    pages = client.fetch_enrollment_pages(token, username, include_progress=True)
+    for enrollment, is_primary in client.iter_enrollments_with_primary(pages):
+        course = enrollment.get("course", {})
+        cid = course.get("id", "")
+        if cid not in rows:
+            rows[cid] = {"enrollment": {}, "is_primary": False}
+        row = rows[cid]
+        if is_primary and not primary_seen:
+            row["is_primary"] = True
+            primary_seen = True
+        for key, value in course.items():
+            row.setdefault(key, value)
+        for key, value in enrollment.items():
+            if key != "course":
+                row["enrollment"].setdefault(key, value)
+
+    for row in rows.values():
+        for key in ("id", "name", "org"):
+            row.setdefault(key, "")
+        media = row.get("media")
+        image = media.get("course_image") if isinstance(media, dict) else None
+        uri = image.get("uri") if isinstance(image, dict) else None
+        row["image_url"] = _course_url(uri) or _course_url(row.get("course_image"))
+        row["about_url"] = _course_url(row.get("course_about"))
+    return list(rows.values())
+
+
 @app.command()
 def courses(
     json_mode: bool = typer.Option(False, "--json", help="Write a JSON result."),
@@ -127,6 +164,9 @@ def courses(
     with _request(json_mode):
         token, username = client.ensure_token()
     with _request(json_mode, "Fetching enrolled courses..."):
+        if json_mode:
+            emit("result", data={"courses": _json_courses(token, username)})
+            return
         enrollments = client.fetch_enrollments(token, username)
 
     rows = []
@@ -138,9 +178,6 @@ def courses(
             seen.add(cid)
             rows.append({"id": cid, "name": course.get("name", ""), "org": course.get("org", "")})
 
-    if json_mode:
-        emit("result", data={"courses": rows})
-        return
     if not rows:
         console.print("[yellow]No enrolled courses found.[/yellow]")
         raise typer.Exit()

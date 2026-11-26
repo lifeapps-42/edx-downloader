@@ -159,17 +159,62 @@ class JsonCliTest(unittest.TestCase):
         self.assertFalse(client.CONFIG_FILE.exists())
 
     def test_courses_order_empty_and_terminal_table(self):
-        with patch.object(client, "ensure_token", return_value=("jwt", "a")), patch.object(client, "fetch_enrollments") as fetch:
-            fetch.return_value = []
+        with patch.object(client, "ensure_token", return_value=("jwt", "a")), patch.object(client, "fetch_enrollment_pages") as fetch:
+            empty = {"primary": None, "enrollments": {"count": 0, "next": None, "results": []}}
+            fetch.return_value = [empty]
             self.assertEqual(self.invoke("courses", "--json"), (0, [{"type": "result", "data": {"courses": []}}]))
             courses = [dict(id="b", name="Biology", org="X"), dict(id="a", name="Math", org="Y")]
-            fetch.return_value = [{"course": c} for c in [*courses, courses[0]]]
+            fetch.return_value = [{"enrollments": {"results": [{"course": c} for c in [*courses, courses[0]]]}}]
             code, [result] = self.invoke("courses", "--json")
-            self.assertEqual((code, result["data"]["courses"]), (0, courses))
+            expected = [dict(c, image_url=None, about_url=None, enrollment={}, is_primary=False) for c in courses]
+            self.assertEqual((code, result["data"]["courses"]), (0, expected))
             code, text = self.invoke("courses", json_output=False)
             self.assertEqual(code, 0)
             self.assertIn("Enrolled Courses", text)
             self.assertEqual(text.count("Biology"), 1)
+
+    def test_courses_merge_primary_and_flatten_all_enrollment_pages(self):
+        primary = {"course": {"id": "one", "media": {"course_image": {"uri": "/covers/1"}},
+                              "course_about": "/about/1", "extra": [False, None]},
+                   "course_assignments": {"past_assignments": []}}
+        next_link = "?page=2&page_size=25&cursor=a%2Bb&filter=x&filter=y"
+        pages = [
+            {"configs": {}, "user_timezone": "UTC",
+             "enrollments": {"next": next_link, "results": [
+                 {"course": {"id": "one", "name": "First name"}, "mode": "audit"}]}},
+            {"primary": primary, "extra": {"future_field": 42},
+             "enrollments": {"next": None, "results": [
+                 {"course": {"id": "two", "media": None, "course_image": "https://cdn.example/img",
+                             "course_about": ""}, "mode": "verified", "certificate": {"url": "/cert"}},
+                 {"course": {"id": "one", "name": "Other name"}, "mode": "honor"}]}},
+        ]
+        requests = []
+        def respond(request):
+            requests.append(request)
+            self.assertLessEqual(len(requests), 2)
+            return httpx.Response(200, json=pages[len(requests) - 1])
+
+        self.mock_http(respond)
+        with patch.object(client, "ensure_token", return_value=("jwt", "a")):
+            code, [record] = self.invoke("courses", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(dict(requests[0].url.params), {"page_size": "50", "requested_fields": "course_progress"})
+        self.assertEqual(requests[1].url.query.decode(), next_link[1:])
+        self.assertEqual(record["data"], {"courses": [
+            {
+                **primary["course"], "name": "First name", "org": "",
+                "image_url": client.BASE_URL + "/covers/1", "about_url": client.BASE_URL + "/about/1",
+                "enrollment": {"mode": "audit", "course_assignments": {"past_assignments": []}},
+                "is_primary": True,
+            },
+            {
+                "id": "two", "name": "", "org": "", "media": None,
+                "course_image": "https://cdn.example/img", "course_about": "",
+                "image_url": "https://cdn.example/img", "about_url": None,
+                "enrollment": {"mode": "verified", "certificate": {"url": "/cert"}},
+                "is_primary": False,
+            },
+        ]})
 
     def course(self, videos):
         blocks = {

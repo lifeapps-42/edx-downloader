@@ -5,7 +5,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -217,30 +217,50 @@ def session_username() -> str | None:
     return username
 
 
-def fetch_enrollments(token: str, username: str) -> list[dict[str, Any]]:
-    """Return every enrolled course (paginates automatically)."""
-    courses: list[dict[str, Any]] = []
-    url: str | None = (
-        f"{BASE_URL}/api/mobile/v4/users/{username}/course_enrollments/"
-    )
+def fetch_enrollment_pages(
+    token: str, username: str, *, include_progress: bool = False
+) -> Iterator[dict[str, Any]]:
+    """Yield each mobile API response, preserving the server's pagination links."""
+    params = {"page_size": "50"}
+    if include_progress:
+        params["requested_fields"] = "course_progress"
+    endpoint = httpx.URL(f"{BASE_URL}/api/mobile/v4/users/{username}/course_enrollments/")
+    url = endpoint.copy_merge_params(params)
     with httpx.Client(timeout=30, headers=_auth_headers(token), follow_redirects=True) as http:
-        while url:
-            resp = http.get(url, params={"page_size": "50"})
+        while True:
+            resp = http.get(url)
             if resp.status_code == 401:
                 raise EdxAuthError("Session expired. Run `edx-dl login` again.")
             resp.raise_for_status()
-            data = resp.json()
+            page = resp.json()
+            yield page
 
-            primary = data.get("primary")
-            if primary and isinstance(primary, dict):
-                courses.append(primary)
+            enrollments = page.get("enrollments", {})
+            next_link = enrollments.get("next") if isinstance(enrollments, dict) else None
+            if not next_link:
+                return
+            url = resp.url.join(next_link)
+            if (url.scheme, url.host, url.port) != (endpoint.scheme, endpoint.host, endpoint.port):
+                raise ValueError("Enrollment pagination link points outside the LMS.")
 
-            enrollments = data.get("enrollments", {})
-            results = enrollments.get("results", []) if isinstance(enrollments, dict) else []
-            courses.extend(results)
 
-            url = (enrollments.get("next") if isinstance(enrollments, dict) else None)
-    return courses
+def iter_enrollments_with_primary(
+    pages: Iterable[dict[str, Any]],
+) -> Iterator[tuple[dict[str, Any], bool]]:
+    for page in pages:
+        primary = page.get("primary")
+        if primary and isinstance(primary, dict):
+            yield primary, True
+        enrollments = page.get("enrollments", {})
+        if isinstance(enrollments, dict):
+            for enrollment in enrollments.get("results", []):
+                yield enrollment, False
+
+
+def fetch_enrollments(token: str, username: str) -> list[dict[str, Any]]:
+    """Return every enrolled course (paginates automatically)."""
+    pages = fetch_enrollment_pages(token, username)
+    return [enrollment for enrollment, _ in iter_enrollments_with_primary(pages)]
 
 
 def parse_course_id(url_or_id: str) -> str:
